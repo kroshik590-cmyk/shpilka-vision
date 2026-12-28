@@ -1,10 +1,10 @@
-
 import asyncio
 import logging
 import os
 import re
 import sqlite3
 import tempfile
+
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -14,17 +14,24 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    FSInputFile,
 )
+
+from video import render_video
+
 
 logging.basicConfig(level=logging.INFO)
 
 router = Router()
 
-DB_PATH = "shpilka.db"
+DB_PATH = os.getenv("DB_PATH", "shpilka.db")
 MAX_VIDEO_SIZE = 20 * 1024 * 1024
+MAX_OUTPUT_SIZE = 49 * 1024 * 1024
 
 sessions = {}
 
+
+# ---------------- DATABASE ----------------
 
 def init_db():
     with sqlite3.connect(DB_PATH) as db:
@@ -41,12 +48,15 @@ def normalize_number(caption):
     if not caption:
         return None
 
-    cleaned = re.sub(r"[^0-9]", "", caption.strip())
+    match = re.fullmatch(
+        r"""[\s"'«»“”‘’]*([0-9])[\s"'«»“”‘’]*""",
+        caption
+    )
 
-    if cleaned in [str(n) for n in range(10)]:
-        return int(cleaned)
+    if not match:
+        return None
 
-    return None
+    return int(match.group(1))
 
 
 def save_animation(number, file_id, channel_id):
@@ -71,8 +81,11 @@ def get_animation(number):
     return result[0] if result else None
 
 
+# ---------------- KEYBOARD ----------------
+
 def make_keyboard(user_id):
     selected = sessions[user_id]["selected"]
+
     buttons = []
 
     for start in range(0, 10, 2):
@@ -84,7 +97,7 @@ def make_keyboard(user_id):
             row.append(
                 InlineKeyboardButton(
                     text=f"{mark} Анимация {number}",
-                    callback_data=f"toggle:{number}",
+                    callback_data=f"toggle:{number}"
                 )
             )
 
@@ -93,26 +106,28 @@ def make_keyboard(user_id):
     buttons.append([
         InlineKeyboardButton(
             text="Очистить выбор",
-            callback_data="clear",
+            callback_data="clear"
         )
     ])
 
     buttons.append([
         InlineKeyboardButton(
             text="🎬 Создать видео",
-            callback_data="create",
+            callback_data="create"
         )
     ])
 
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+# ---------------- CHANNEL ANIMATIONS ----------------
+
 @router.channel_post(F.video)
 async def channel_animation(message: Message):
     number = normalize_number(message.caption)
 
     if number is None:
-        logging.warning("Публикация без номера 0–9")
+        logging.warning("Видео в канале без номера 0–9")
         return
 
     save_animation(
@@ -124,34 +139,45 @@ async def channel_animation(message: Message):
     logging.info("Сохранена анимация №%s", number)
 
 
+# ---------------- START ----------------
+
 @router.message(CommandStart())
 async def start(message: Message):
     await message.answer(
         "🎬 Добро пожаловать в Shpilka Vision!\n\n"
-        "Отправь видео размером до 20 МБ.\n"
-        "Выбери одну или несколько анимаций от 0 до 9.\n"
-        "Нажми «Создать видео»."
+        "Отправь своё видео размером до 20 МБ.\n"
+        "Затем выбери одну или несколько анимаций от 0 до 9.\n\n"
+        "Нажми «Создать видео», и бот соберёт ролик."
     )
 
+
+# ---------------- RECEIVE VIDEO ----------------
 
 @router.message(F.video)
 async def receive_video(message: Message, bot: Bot):
     video = message.video
-
-    if video.file_size and video.file_size > MAX_VIDEO_SIZE:
-        await message.answer("Максимальный размер видео — 20 МБ.")
-        return
-
     user_id = message.from_user.id
 
     old = sessions.get(user_id)
-    if old and old.get("path"):
-        Path(old["path"]).unlink(missing_ok=True)
+
+    if old and old.get("busy"):
+        await message.answer(
+            "Сейчас обрабатывается предыдущее видео. "
+            "Дождись окончания монтажа."
+        )
+        return
+
+    if video.file_size and video.file_size > MAX_VIDEO_SIZE:
+        await message.answer(
+            "Максимальный размер исходного видео — 20 МБ."
+        )
+        return
 
     temp = tempfile.NamedTemporaryFile(
         suffix=".mp4",
         delete=False
     )
+
     video_path = temp.name
     temp.close()
 
@@ -160,38 +186,60 @@ async def receive_video(message: Message, bot: Bot):
             video.file_id,
             destination=video_path
         )
+
     except Exception:
         Path(video_path).unlink(missing_ok=True)
-        await message.answer("Не удалось загрузить видео. Попробуй ещё раз.")
+
+        logging.exception("Ошибка скачивания исходного видео")
+
+        await message.answer(
+            "Не удалось загрузить видео. Попробуй ещё раз."
+        )
         return
+
+    if old and old.get("path"):
+        Path(old["path"]).unlink(missing_ok=True)
 
     sessions[user_id] = {
         "path": video_path,
-        "selected": set(),
+        "selected": [],
+        "busy": False
     }
 
     await message.answer(
         "Видео получено! ✅\n\n"
-        "Выбери одну или несколько анимаций:",
-        reply_markup=make_keyboard(user_id),
+        "Выбери одну или несколько анимаций.\n"
+        "Порядок выбора будет сохранён:",
+        reply_markup=make_keyboard(user_id)
     )
 
+
+# ---------------- SELECT ANIMATIONS ----------------
 
 @router.callback_query(F.data.startswith("toggle:"))
 async def toggle_animation(callback: CallbackQuery):
     user_id = callback.from_user.id
 
     if user_id not in sessions:
-        await callback.answer("Сначала отправь видео.", show_alert=True)
+        await callback.answer(
+            "Сначала отправь видео.",
+            show_alert=True
+        )
+        return
+
+    state = sessions[user_id]
+
+    if state["busy"]:
+        await callback.answer("Видео уже обрабатывается.")
         return
 
     number = int(callback.data.split(":")[1])
-    selected = sessions[user_id]["selected"]
+    selected = state["selected"]
 
     if number in selected:
         selected.remove(number)
     else:
-        selected.add(number)
+        selected.append(number)
 
     await callback.message.edit_reply_markup(
         reply_markup=make_keyboard(user_id)
@@ -208,6 +256,10 @@ async def clear_selection(callback: CallbackQuery):
         await callback.answer("Сначала отправь видео.")
         return
 
+    if sessions[user_id]["busy"]:
+        await callback.answer("Видео уже обрабатывается.")
+        return
+
     sessions[user_id]["selected"].clear()
 
     await callback.message.edit_reply_markup(
@@ -217,15 +269,26 @@ async def clear_selection(callback: CallbackQuery):
     await callback.answer("Выбор очищен")
 
 
+# ---------------- CREATE VIDEO ----------------
+
 @router.callback_query(F.data == "create")
-async def create_video(callback: CallbackQuery):
+async def create_video(callback: CallbackQuery, bot: Bot):
     user_id = callback.from_user.id
 
     if user_id not in sessions:
-        await callback.answer("Сначала отправь видео.", show_alert=True)
+        await callback.answer(
+            "Сначала отправь видео.",
+            show_alert=True
+        )
         return
 
-    selected = sorted(sessions[user_id]["selected"])
+    state = sessions[user_id]
+
+    if state["busy"]:
+        await callback.answer("Монтаж уже запущен.")
+        return
+
+    selected = list(state["selected"])
 
     if not selected:
         await callback.answer(
@@ -234,41 +297,110 @@ async def create_video(callback: CallbackQuery):
         )
         return
 
-    missing = [
-        number for number in selected
-        if not get_animation(number)
-    ]
+    animation_ids = {}
 
-    if missing:
-        await callback.answer(
-            "В канале ещё нет анимаций: "
-            + ", ".join(map(str, missing)),
-            show_alert=True
-        )
-        return
+    for number in selected:
+        file_id = get_animation(number)
 
-    await callback.answer()
+        if not file_id:
+            await callback.answer(
+                f"В канале ещё нет анимации №{number}.",
+                show_alert=True
+            )
+            return
 
-    await callback.message.answer(
-        "Анимации найдены: "
-        + ", ".join(map(str, selected))
-        + "\n\nСледующий этап — подключение видеосборки."
+        animation_ids[number] = file_id
+
+    state["busy"] = True
+
+    await callback.answer("Начинаю монтаж!")
+
+    status = await callback.message.answer(
+        "⏳ Скачиваю анимации и собираю видео...\n"
+        "Это может занять некоторое время."
     )
 
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            workdir = Path(workdir)
+
+            animation_paths = []
+
+            for number in selected:
+                animation_path = workdir / f"animation_{number}.mp4"
+
+                await bot.download(
+                    animation_ids[number],
+                    destination=str(animation_path)
+                )
+
+                animation_paths.append(str(animation_path))
+
+            output_path = workdir / "shpilka_vision.mp4"
+
+            await asyncio.to_thread(
+                render_video,
+                state["path"],
+                animation_paths,
+                str(output_path)
+            )
+
+            if not output_path.exists():
+                raise RuntimeError("Результат не найден")
+
+            if output_path.stat().st_size > MAX_OUTPUT_SIZE:
+                await status.edit_text(
+                    "Готовое видео получилось слишком большим "
+                    "для отправки через бота. Попробуй более "
+                    "короткое исходное видео."
+                )
+                return
+
+            await status.edit_text(
+                "✅ Монтаж завершён! Отправляю видео..."
+            )
+
+            await callback.message.answer_video(
+                FSInputFile(str(output_path)),
+                caption="🎬 Готово! Shpilka Vision"
+            )
+
+            await status.delete()
+
+    except Exception:
+        logging.exception("Ошибка создания видео")
+
+        await status.edit_text(
+            "Не удалось создать видео.\n"
+            "Попробуй ещё раз. Если ошибка повторится, "
+            "понадобятся журналы работы бота."
+        )
+
+    finally:
+        state["busy"] = False
+
+
+# ---------------- MAIN ----------------
 
 async def main():
     init_db()
 
     token = os.getenv("BOT_TOKEN")
+
     if not token:
         raise RuntimeError("Не задан BOT_TOKEN")
 
     bot = Bot(token=token)
+
     dp = Dispatcher()
     dp.include_router(router)
 
     logging.info("Shpilka Vision запущен")
-    await dp.start_polling(bot)
+
+    await dp.start_polling(
+        bot,
+        allowed_updates=dp.resolve_used_update_types()
+    )
 
 
 if __name__ == "__main__":
